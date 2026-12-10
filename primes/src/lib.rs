@@ -38,7 +38,7 @@ const WINDOW_MAX: usize = 1 << 18; // most primes decoded by one fill_window cal
 
 const SIZE_SLOTS: usize = 1024; // per-size totals, indexed by half the gap; no gap in range is near 2048
 const RECENT: usize = 4096; // the newest gaps of each tick are kept, for views that draw them
-const STATE_VERSION: f64 = 2.0;
+const STATE_VERSION: f64 = 3.0; // 3: the zigzag summary joined the stats block
 const STATE_HEAD: usize = 12; // numbers before the lists in export_state()
 
 // ─── Statistics for the views ───────────────────────────────────
@@ -59,6 +59,7 @@ const CHANGE_RANGE: i64 = 240; // next gap minus this gap, -240..240
 const CHANGE_BINS: usize = 2 * CHANGE_RANGE as usize + 1;
 const RUN_MAX: usize = 12; // runs of equal gaps are counted by length, 12 and up together
 const DOT_CAP: u32 = 60_000; // runs of 3, and of 4, kept for the chart; longer runs are all kept
+const ZZ_BUCKETS: usize = 4096; // the zigzag summary: the whole run, in this many slices
 const CRAMER_FROM: u64 = 11; // below this, (ln p)^2 is too small for the ratio to mean anything
 
 const S_COL_HIST: usize = 0; // COLS x COL_SLOTS gap counts
@@ -79,7 +80,18 @@ const S_RUN_FIRST_P: usize = S_RUN_COUNT + RUN_MAX + 1; // where each length fir
 const S_RUN_FIRST_GAP: usize = S_RUN_FIRST_P + RUN_MAX + 1; // ...and with which gap
 const S_RUN_OPEN: usize = S_RUN_FIRST_GAP + RUN_MAX + 1; // equal gaps in the run still going
 const S_COLS_USED: usize = S_RUN_OPEN + 1;
-const S_LEN: usize = S_COLS_USED + 1;
+// The zigzag: the gaps drawn as a line, gap 0 climbing, gap 1 falling, and so on,
+// each one moving half its size across and up or down. Across, the line reaches
+// (p - 2) / 2 at prime p. The whole run is kept as ZZ_BUCKETS slices of that
+// distance, each ZZ_SPAN primes wide; when the run outgrows them, neighbouring
+// slices merge and the span doubles. Each slice keeps the lowest and highest
+// height the line touches in it, and its largest gap (0: nothing there yet).
+const S_ZZ_LO: usize = S_COLS_USED + 1; // ZZ_BUCKETS
+const S_ZZ_HI: usize = S_ZZ_LO + ZZ_BUCKETS; // ZZ_BUCKETS
+const S_ZZ_BIG: usize = S_ZZ_HI + ZZ_BUCKETS; // ZZ_BUCKETS
+const S_ZZ_H: usize = S_ZZ_BIG + ZZ_BUCKETS; // the line's height now
+const S_ZZ_SPAN: usize = S_ZZ_H + 1; // primes per slice: 2, 4, 8, ...
+const S_LEN: usize = S_ZZ_SPAN + 1;
 const STATS_STATE: usize = 8; // numbers after the stats block in export_state(): see there
 
 /// First gap index of column `c`.
@@ -310,6 +322,10 @@ impl PrimeEngine {
         {
             return false;
         }
+        let span = s[STATE_HEAD + 4 * found + 3 * largest + 2 * SIZE_SLOTS + 2 * records + S_ZZ_SPAN];
+        if !(span >= 2.0 && span.log2().fract() == 0.0) {
+            return false;
+        }
         let cells = &s[STATE_HEAD..STATE_HEAD + 4 * found];
         if cells.chunks_exact(4).any(|c| !(c[0] >= 0.0 && c[0] < GRID_CELLS as f64 && c[0].fract() == 0.0)) {
             return false;
@@ -483,7 +499,8 @@ impl PrimeEngine {
     /// The block's layout, in this order: the S_* offsets col_hist, col_count,
     /// col_gap_sum, col_start, col_end, col_sexy, col_rmax, norm, norm_n, norm_sum,
     /// change, change_n, change_sum, run_count, run_first_p, run_first_gap, run_open,
-    /// cols_used; then COLS, COL_SLOTS, NORM_BINS, NORM_BIN, CHANGE_RANGE, RUN_MAX.
+    /// cols_used; then COLS, COL_SLOTS, NORM_BINS, NORM_BIN, CHANGE_RANGE, RUN_MAX;
+    /// then zz_lo, zz_hi, zz_big, zz_h, zz_span, ZZ_BUCKETS.
     pub fn stats_layout(&self) -> Vec<f64> {
         [
             S_COL_HIST, S_COL_COUNT, S_COL_GAP_SUM, S_COL_START, S_COL_END, S_COL_SEXY, S_COL_RMAX,
@@ -494,6 +511,7 @@ impl PrimeEngine {
         .iter()
         .map(|&v| v as f64)
         .chain([NORM_BIN, CHANGE_RANGE as f64, RUN_MAX as f64])
+        .chain([S_ZZ_LO, S_ZZ_HI, S_ZZ_BIG, S_ZZ_H, S_ZZ_SPAN, ZZ_BUCKETS].iter().map(|&v| v as f64))
         .collect()
     }
     /// Runs of 3+ equal gaps for the chart, as triples: starting prime, length, gap.
@@ -554,7 +572,11 @@ impl PrimeEngine {
             wheel: vec![0xffu8; WHEEL_BYTES],
             base: Vec::with_capacity(9600), // there are 9592 primes below 100,000; it grows to 1,077,871
             base_next: Vec::with_capacity(6600),
-            stats: vec![0.0; S_LEN],
+            stats: {
+                let mut s = vec![0.0; S_LEN];
+                s[S_ZZ_SPAN] = 2.0;
+                s
+            },
             col: 0,
             col_next: col_start(1),
             ln_p: 0.0,
@@ -744,6 +766,31 @@ impl PrimeEngine {
         if g1 == 6 || (g1 == 2 && g2 == 4) || (g1 == 4 && g2 == 2) {
             s[S_COL_SEXY + c] += 1.0;
         }
+        // The zigzag: this gap's stroke, from the height before it to the height after
+        let h0 = s[S_ZZ_H];
+        let h1 = if i & 1 == 0 { h0 + g1 as f64 / 2.0 } else { h0 - g1 as f64 / 2.0 };
+        s[S_ZZ_H] = h1;
+        let along = p + g1 as u64 - 2; // twice the distance across, at the stroke's end
+        while along / s[S_ZZ_SPAN] as u64 >= ZZ_BUCKETS as u64 {
+            Self::zz_halve(s);
+        }
+        let b = (along / s[S_ZZ_SPAN] as u64) as usize;
+        let (lo, hi) = if h0 < h1 { (h0, h1) } else { (h1, h0) };
+        if s[S_ZZ_BIG + b] == 0.0 {
+            s[S_ZZ_LO + b] = lo;
+            s[S_ZZ_HI + b] = hi;
+        } else {
+            if lo < s[S_ZZ_LO + b] {
+                s[S_ZZ_LO + b] = lo;
+            }
+            if hi > s[S_ZZ_HI + b] {
+                s[S_ZZ_HI + b] = hi;
+            }
+        }
+        if g1 as f64 > s[S_ZZ_BIG + b] {
+            s[S_ZZ_BIG + b] = g1 as f64;
+        }
+
         if i == 0 {
             return; // the gap of 1, from 2 to 3, is left out of everything below
         }
@@ -801,6 +848,29 @@ impl PrimeEngine {
             self.run_start = p;
         }
         self.stats[S_RUN_OPEN] = self.run_len as f64;
+    }
+
+    /// The zigzag has outgrown its slices: merge each pair, and double the span.
+    fn zz_halve(s: &mut [f64]) {
+        for j in 0..ZZ_BUCKETS / 2 {
+            let (a, b) = (2 * j, 2 * j + 1);
+            let (big_a, big_b) = (s[S_ZZ_BIG + a], s[S_ZZ_BIG + b]);
+            let (lo, hi) = match (big_a > 0.0, big_b > 0.0) {
+                (true, true) => (s[S_ZZ_LO + a].min(s[S_ZZ_LO + b]), s[S_ZZ_HI + a].max(s[S_ZZ_HI + b])),
+                (true, false) => (s[S_ZZ_LO + a], s[S_ZZ_HI + a]),
+                (false, true) => (s[S_ZZ_LO + b], s[S_ZZ_HI + b]),
+                (false, false) => (0.0, 0.0),
+            };
+            s[S_ZZ_LO + j] = lo;
+            s[S_ZZ_HI + j] = hi;
+            s[S_ZZ_BIG + j] = big_a.max(big_b);
+        }
+        for j in ZZ_BUCKETS / 2..ZZ_BUCKETS {
+            s[S_ZZ_LO + j] = 0.0;
+            s[S_ZZ_HI + j] = 0.0;
+            s[S_ZZ_BIG + j] = 0.0;
+        }
+        s[S_ZZ_SPAN] *= 2.0;
     }
 
     /// The run of equal gaps has ended: count it.
@@ -1174,6 +1244,42 @@ mod tests {
             assert!(rebuilt.updated_keys.is_empty() && rebuilt.new_disc_keys.is_empty());
         }
         assert_eq!(totals(&rebuilt), expected);
+    }
+
+    #[test]
+    fn zigzag_summary_matches_a_direct_walk() {
+        let gaps = 1_000_000usize;
+        let primes = plain_sieve(16_000_000);
+        let mut e = PrimeEngine::new();
+        run(&mut e, gaps as u64);
+        let st = &e.stats;
+        let span = st[S_ZZ_SPAN] as u64;
+        // The line reaches (p - 2) / 2 across by the last prime: it must fit the slices
+        let end = primes[gaps] as u64 - 2;
+        assert!(end / span < ZZ_BUCKETS as u64 && end / (span / 2) >= ZZ_BUCKETS as u64);
+
+        let mut lo = vec![f64::INFINITY; ZZ_BUCKETS];
+        let mut hi = vec![f64::NEG_INFINITY; ZZ_BUCKETS];
+        let mut big = vec![0.0; ZZ_BUCKETS];
+        let mut h = 0.0f64;
+        for i in 0..gaps {
+            let g = (primes[i + 1] - primes[i]) as f64;
+            let h1 = if i % 2 == 0 { h + g / 2.0 } else { h - g / 2.0 };
+            let b = ((primes[i + 1] as u64 - 2) / span) as usize;
+            lo[b] = lo[b].min(h.min(h1));
+            hi[b] = hi[b].max(h.max(h1));
+            if g > big[b] {
+                big[b] = g;
+            }
+            h = h1;
+        }
+        assert_eq!(st[S_ZZ_H], h);
+        for b in 0..ZZ_BUCKETS {
+            assert_eq!(st[S_ZZ_BIG + b], big[b], "slice {b}");
+            if big[b] > 0.0 {
+                assert_eq!((st[S_ZZ_LO + b], st[S_ZZ_HI + b]), (lo[b], hi[b]), "slice {b}");
+            }
+        }
     }
 
     #[test]
